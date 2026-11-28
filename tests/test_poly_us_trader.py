@@ -17,7 +17,7 @@ import pytest
 pytest.importorskip("polymarket_us")
 
 from poly_us_trader import PolyUSPaperTrader, _taker_fee
-from local_db import get_local_db  # D1: settlement ledger lives in SQLite pnl_ledger
+from local_db import get_local_db, PolyLocalDB  # D1: settlement ledger lives in SQLite pnl_ledger
 
 import config
 
@@ -2029,3 +2029,62 @@ def test_own_side_prob_maps_to_the_side_we_bought():
     assert _own_side_prob(0.95, "no") == pytest.approx(0.05)
     assert _own_side_prob(0.0, "yes") == 0.0
     assert _own_side_prob(0.0, "no") == pytest.approx(1.0)
+
+
+def test_resolve_order_uses_poly_db_and_preserves_fractional_quantity(temp_trader):
+    db = PolyLocalDB(db_path=str(temp_trader.ledger_file.parent / "poly-fill.db"),
+                     mode="dry", auto_sync=False)
+    temp_trader._poly_db_cache = db
+    order = {"slug": "fractional-live", "question": "Q", "side": "yes",
+             "cost": 10.0, "state": "resting"}
+
+    temp_trader._resolve_order(order, "fractional-order", 1.5)
+
+    assert db.db_path.endswith("poly-fill.db")
+    row = db._get_conn().execute(
+        "SELECT qty, venue, mode FROM fills WHERE order_id = 'fractional-order'").fetchone()
+    assert tuple(row) == (1.5, "polymarket_us", "dry")
+
+
+def test_resolve_order_halts_when_required_poly_db_unavailable(temp_trader):
+    order = {"slug": "db-down", "question": "Q", "side": "yes",
+             "cost": 10.0, "state": "resting"}
+    with patch.object(temp_trader, "_poly_db", return_value=None):
+        temp_trader._resolve_order(order, "db-down-order", 0.5)
+    assert temp_trader.state["venue_recon_halted"] is True
+
+
+def _assert_entry_refused_after_halt(temp_trader):
+    temp_trader.preview_order = MagicMock(return_value=True)
+    book = {"bbo": {"yes_bid": "0.94", "yes_ask": "0.96"}}
+    with patch("poly_us_trader.polymarket_us_client.get_market_book", return_value=book):
+        assert temp_trader.execute_paper_trade({
+            "slug": "blocked-after-db-error", "question": "Q", "side": "yes",
+            "price": 0.95, "ref_prob": 0.98}) is False
+
+
+def test_resolve_order_native_fill_exception_halts_future_entries(temp_trader):
+    db = MagicMock()
+    db.record_fill.side_effect = RuntimeError("native fill write failed")
+    temp_trader._poly_db_cache = db
+    order = {"slug": "native-exception", "question": "Q", "side": "yes",
+             "price": 0.95, "cost": 10.0, "state": "resting"}
+    with patch("poly_us_trader.log.error") as error:
+        temp_trader._resolve_order(order, "native-exception-order", 1.5)
+    assert temp_trader.state["venue_recon_halted"] is True
+    error.assert_called()
+    _assert_entry_refused_after_halt(temp_trader)
+
+
+def test_resolve_order_unified_fill_exception_halts_future_entries(temp_trader):
+    db = MagicMock()
+    db.record_fill.return_value = True
+    db.record_fill_unified.side_effect = RuntimeError("unified fill write failed")
+    temp_trader._poly_db_cache = db
+    order = {"slug": "unified-exception", "question": "Q", "side": "yes",
+             "price": 0.95, "cost": 10.0, "state": "resting"}
+    with patch("poly_us_trader.log.error") as error:
+        temp_trader._resolve_order(order, "unified-exception-order", 1.5)
+    assert temp_trader.state["venue_recon_halted"] is True
+    error.assert_called()
+    _assert_entry_refused_after_halt(temp_trader)

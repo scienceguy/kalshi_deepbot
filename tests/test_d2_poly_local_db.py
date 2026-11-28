@@ -213,3 +213,39 @@ def test_record_fill_unified_idempotent(tmp_path):
     assert db.record_fill_unified(fill, venue="kalshi")
     assert db.record_fill_unified(fill, venue="kalshi")
     assert db._get_conn().execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 1
+
+
+def test_identical_partial_executions_use_native_ids_and_legacy_fallback(tmp_path):
+    db = local_db.LocalDB(db_path=str(tmp_path / "fill.db"))
+    base = {"ticker": "KXBTC15M-X", "side": "no", "price_cents": 95,
+            "qty": 1.5, "order_id": "partial-order"}
+    assert db.record_fill_unified({**base, "fill_id": "exec-1"}, venue="kalshi")
+    assert db.record_fill_unified({**base, "fill_id": "exec-2"}, venue="kalshi")
+    assert db.record_fill_unified({**base, "fill_id": "exec-2"}, venue="kalshi")
+    assert db.record_fill_unified(base, venue="kalshi")
+    assert db.record_fill_unified(base, venue="kalshi")
+    assert db._get_conn().execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 3
+
+
+def test_native_execution_id_cumulative_update_replaces_prior_fill(tmp_path):
+    db = local_db.LocalDB(db_path=str(tmp_path / "fill.db"))
+    base = {"ticker": "KXBTC15M-X", "side": "no", "price_cents": 95,
+            "order_id": "partial-order", "execution_id": "exec-cumulative"}
+    assert db.record_fill_unified({**base, "qty": 1.0, "raw": {"seq": 1}}, venue="kalshi")
+    assert db.record_fill_unified({**base, "qty": 1.5, "raw": {"seq": 2}}, venue="kalshi")
+    rows = db._get_conn().execute("SELECT qty, raw_json FROM fills").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["qty"] == 1.5
+    assert json.loads(rows[0]["raw_json"]) == {"seq": 2}
+
+
+def test_raw_less_replay_preserves_existing_raw_json(tmp_path):
+    db = local_db.LocalDB(db_path=str(tmp_path / "fill.db"))
+    fill = {"ticker": "KXBTC15M-X", "side": "no", "price_cents": 95,
+            "qty": 1.5, "order_id": "raw-order", "raw": {"venue_fill_id": "exec-raw"}
+    }
+    assert db.record_fill_unified(fill, venue="kalshi")
+    assert db.record_fill_unified({k: v for k, v in fill.items() if k != "raw"}, venue="kalshi")
+    raw = db._get_conn().execute(
+        "SELECT raw_json FROM fills WHERE order_id = 'raw-order'").fetchone()[0]
+    assert json.loads(raw) == {"venue_fill_id": "exec-raw"}

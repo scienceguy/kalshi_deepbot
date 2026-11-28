@@ -2468,9 +2468,14 @@ class LocalDB:
                 return False
             oid = str(fill.get("order_id", ""))
             ts = fill.get("ts") or datetime.now(timezone.utc).isoformat()
-            fid = self._fid(f"{venue}|{oid}|{fill.get('ticker','')}|"
-                            f"{fill.get('side','')}|{fill.get('qty',0)}|"
-                            f"{fill.get('price_cents',0)}")
+            native_id = next((fill.get(key) for key in
+                              ("fill_id", "trade_id", "execution_id", "id")
+                              if fill.get(key) not in (None, "")), None)
+            identity = (f"{venue}|{native_id}" if native_id is not None else
+                        f"{venue}|{oid}|{fill.get('ticker','')}|"
+                        f"{fill.get('side','')}|{fill.get('qty',0)}|"
+                        f"{fill.get('price_cents',0)}")
+            fid = self._fid(identity)
             raw_payload = fill.get("raw")
             raw_json = (json.dumps(raw_payload, sort_keys=True)
                         if isinstance(raw_payload, dict) else "{}")
@@ -2487,7 +2492,8 @@ class LocalDB:
                         price_cents = excluded.price_cents, qty = excluded.qty,
                         fee_dollars = excluded.fee_dollars,
                         maker_taker = excluded.maker_taker,
-                        raw_json = excluded.raw_json,
+                        raw_json = CASE WHEN excluded.raw_json = '{}'
+                            THEN fills.raw_json ELSE excluded.raw_json END,
                         settled = CASE WHEN excluded.settled = 1 THEN 1 ELSE fills.settled END,
                         settlement_price_cents = CASE WHEN excluded.settled = 1
                             THEN excluded.settlement_price_cents ELSE fills.settlement_price_cents END,
