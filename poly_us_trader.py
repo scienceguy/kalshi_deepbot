@@ -1348,8 +1348,12 @@ class PolyUSPaperTrader:
                     if not (fill_ok and unified_ok):
                         self.state["venue_recon_halted"] = True
                         log.error("Live fill persistence failed for %s", oid)
+                else:
+                    self.state["venue_recon_halted"] = True
+                    log.error("Live fill persistence unavailable for %s", oid)
             except Exception as e:
-                log.debug("Poly DB fill record failed: %s", e)
+                self.state["venue_recon_halted"] = True
+                log.error("Live fill persistence failed for %s: %s", oid, e)
             o["state"] = "filled"
             emit_event("poly_us_trader", "order.filled",
                        {"order_id": oid, "slug": o.get("slug", ""),
