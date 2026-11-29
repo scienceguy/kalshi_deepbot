@@ -124,8 +124,8 @@ def test_portfolio_positions_call(monkeypatch):
     def mock_get(self, path, *, query=None, authenticated=False):
         call_kwargs["authenticated"] = authenticated
         call_kwargs["path"] = path
-        # Return a minimal dict to avoid network calls
-        return {"markets": [], "cursor": None}
+        # Return a minimal valid single-page positions response.
+        return {"positions": {}}
 
     PolymarketUS.get = mock_get
 
@@ -137,6 +137,33 @@ def test_portfolio_positions_call(monkeypatch):
         assert call_kwargs["path"] == "/v1/portfolio/positions"
     finally:
         PolymarketUS.get = original_get
+
+
+def test_positions_reject_conflicting_duplicate_slug_across_pages(monkeypatch):
+    monkeypatch.setattr(polymarket_us_client, "_enforce_rate_limit", lambda *a, **k: None)
+    client = MagicMock()
+    client.get.side_effect = [
+        {"positions": {"market-a": {"qty": 1}}, "eof": False, "nextCursor": "page-2"},
+        {"positions": {"market-a": {"qty": 2}}, "eof": True},
+    ]
+    monkeypatch.setattr(polymarket_us_client, "_get_authenticated_client", lambda: client)
+
+    with pytest.raises(ValueError, match="conflicting duplicate position"):
+        polymarket_us_client.get_portfolio_positions()
+
+
+def test_positions_merge_valid_pages_and_allow_identical_duplicates(monkeypatch):
+    monkeypatch.setattr(polymarket_us_client, "_enforce_rate_limit", lambda *a, **k: None)
+    client = MagicMock()
+    client.get.side_effect = [
+        {"positions": {"market-a": {"qty": 1}}, "eof": False, "nextCursor": "page-2"},
+        {"positions": {"market-a": {"qty": 1}, "market-b": {"qty": 3}}, "eof": True},
+    ]
+    monkeypatch.setattr(polymarket_us_client, "_get_authenticated_client", lambda: client)
+
+    assert polymarket_us_client.get_portfolio_positions() == {
+        "positions": {"market-a": {"qty": 1}, "market-b": {"qty": 3}}}
+    assert client.get.call_count == 2
 
 
 def test_account_balances_call(monkeypatch):
@@ -466,6 +493,27 @@ def test_get_open_orders_raises_on_failure(monkeypatch):
 
     with pytest.raises(RuntimeError):
         polymarket_us_client.get_open_orders()
+
+
+@pytest.mark.parametrize("response", [{}, {"orders": None}, {"orders": {}}, []])
+def test_get_open_orders_rejects_missing_or_malformed_orders(monkeypatch, response):
+    monkeypatch.setattr(polymarket_us_client, "_enforce_rate_limit", lambda *a, **k: None)
+    client = MagicMock()
+    client.orders.list.return_value = response
+    monkeypatch.setattr(polymarket_us_client, "_get_authenticated_client", lambda: client)
+
+    with pytest.raises(polymarket_us_client.PolymarketAPIError, match="malformed open orders"):
+        polymarket_us_client.get_open_orders()
+
+
+def test_get_open_orders_returns_actual_order_list(monkeypatch):
+    monkeypatch.setattr(polymarket_us_client, "_enforce_rate_limit", lambda *a, **k: None)
+    client = MagicMock()
+    orders = [{"id": "order-1", "marketSlug": "market-a"}]
+    client.orders.list.return_value = {"orders": orders}
+    monkeypatch.setattr(polymarket_us_client, "_get_authenticated_client", lambda: client)
+
+    assert polymarket_us_client.get_open_orders() == orders
 
 
 def test_get_open_orders_returns_empty_only_when_venue_is_empty(monkeypatch):

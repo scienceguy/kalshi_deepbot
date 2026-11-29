@@ -253,10 +253,32 @@ def _get_authenticated_client():
     return client
 
 def get_portfolio_positions() -> dict:
-    """Fetch portfolio positions (authenticated endpoint)."""
-    _enforce_rate_limit(lane="reads")
+    """Fetch every position page, rejecting conflicting duplicate slugs."""
     client = _get_authenticated_client()
-    return client.get("/v1/portfolio/positions", authenticated=True)
+    merged = {}
+    seen = set()
+    cursor = None
+    while True:
+        _enforce_rate_limit(lane="reads")
+        page = client.get("/v1/portfolio/positions",
+                          query={"cursor": cursor} if cursor else None,
+                          authenticated=True)
+        if not isinstance(page, dict) or not isinstance(page.get("positions"), dict):
+            raise ValueError("malformed positions page")
+        for slug, position in page["positions"].items():
+            if slug in merged and merged[slug] != position:
+                raise ValueError(f"conflicting duplicate position: {slug}")
+            merged[slug] = position
+        if "eof" not in page and page.get("nextCursor") is None:
+            return {"positions": merged}
+        if type(page.get("eof")) is not bool:
+            raise ValueError("malformed positions pagination")
+        if page["eof"]:
+            return {"positions": merged}
+        cursor = page.get("nextCursor")
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise ValueError("malformed positions pagination cursor")
+        seen.add(cursor)
 
 def prewarm() -> bool:
     """L6: pre-warm the persistent HTTP session at startup.
@@ -473,7 +495,9 @@ def get_open_orders() -> list:
     _enforce_rate_limit(lane="orders")
     client = _get_authenticated_client()
     resp = client.orders.list()
-    return resp.get("orders", []) or []
+    if not isinstance(resp, dict) or not isinstance(resp.get("orders"), list):
+        raise PolymarketAPIError("malformed open orders response")
+    return resp["orders"]
 
 def cancel_order(order_id: str, market_slug: str = "") -> bool:
     """Cancel a Polymarket US order by id and market slug.
